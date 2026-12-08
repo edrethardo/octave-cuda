@@ -21,6 +21,8 @@ Origin of third-party parts
    - patches/0002-0009: modifications of vLLM source files; the patched files remain under the vLLM licence.
    The Octave KV cache format and the original HIP kernels were proposed in vLLM RFC #59773 and merged in
    vLLM PR #59774.
+   Octave was designed and created by Miguel Ángel Hidalgo Mora (@JartX, Neurothic.io / INCloud Solutions),
+   with key contributions from Tun Jian Tan (@tjtanaa) and EmbeddedLLM.
 
 
 No model weights are included. See THIRD_PARTY.md for the models used in the measurements and their licences.

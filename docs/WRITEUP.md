@@ -14,6 +14,8 @@ TurboQuant (Triton; at the vLLM commit we used it is not enabled for Qwen4's QSA
 
 Priorities: correctness > reproducible measurement > memory > speed.
 
+Octave itself was designed and created by Miguel Ángel Hidalgo Mora (@JartX, Neurothic.io / INCloud Solutions), with key contributions from Tun Jian Tan (@tjtanaa) and EmbeddedLLM; this project is an independent CUDA port.
+
 ## 2. Summary
 
 - **Qwen4 runs on a single 3090 in vLLM with Octave KV.** The KV pool reaches **511,360 tokens**, fp8 only 213,248.

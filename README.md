@@ -6,6 +6,13 @@ A port of the **Octave 3-bit KV cache** from vLLM's AMD backend (`ROCM_OCTAVE`, 
 **RTX 3090** (Ampere, sm_86, 24 GB), and wired into vLLM as an attention backend `CUDA_OCTAVE` and as the main KV cache
 of Qwen4's sparse attention (QSA).
 
+> **Credit.** Octave was designed and created by **Miguel Ángel Hidalgo Mora** ([@JartX](https://github.com/JartX),
+> [Neurothic.io](https://neurothic.io) / INCloud Solutions), with key contributions from **Tun Jian Tan**
+> ([@tjtanaa](https://github.com/tjtanaa)) and **EmbeddedLLM**. The format, the codebooks and the original HIP kernels
+> are theirs (vLLM RFC [#59773](https://github.com/vllm-project/vllm/issues/59773), PR
+> [#59774](https://github.com/vllm-project/vllm/pull/59774)). This repository is an independent CUDA port of that work
+> and is not affiliated with them.
+
 Target workload: **Qwen4-35B-A3B** (int4 AutoRound) with long context for coding agents on a single consumer GPU.
 With Octave the 3090 serves a 491,520-token window with the standard flags (524,288 with one sequence); fp8 KV stops
 near 213K.
@@ -211,3 +218,5 @@ reference, mutation tests (deliberately broken kernels must fail) and compute-sa
 ## Licence
 
 Apache License 2.0 (`LICENSE`). Origins of the vLLM-derived files: `NOTICE`. Models: `THIRD_PARTY.md`.
+
+Octave itself: designed and created by Miguel Ángel Hidalgo Mora (@JartX, Neurothic.io / INCloud Solutions), with key contributions from Tun Jian Tan (@tjtanaa) and EmbeddedLLM.
