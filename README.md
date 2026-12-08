@@ -119,7 +119,7 @@ Requirements: Linux x86_64, an sm_86 GPU with 24 GB for serving (we used driver 
 9.5 GB). No system CUDA toolkit and no root are needed: nvcc comes as a pip wheel into the venv.
 
 ```bash
-git clone <this repository> octave-cuda && cd octave-cuda
+git clone https://github.com/edrethardo/octave-cuda.git && cd octave-cuda
 export OCTAVE_BASE=$HOME/octave-cuda-data       # venv, model, caches and logs go here (not into the clone)
 bash scripts/setup_box_venv.sh                  # uv venv: Python 3.12, vLLM 16d57e9e wheel (cu132), nvcc wheel, pytest
 tail -3 $OCTAVE_BASE/logs/setup_venv.log        # ends with "DONE"
