@@ -1,0 +1,98 @@
+From 012d52d60d0da9e92800e3157ff334cd7cd75731 Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:30:11 +0100
+Subject: [PATCH] Qwen4Exp QSA (NVIDIA): Octave output gate fused into the
+ merge kernel, int64 positions read directly (P5b)
+
+---
+ vllm/models/qwen4_exp/nvidia/qsa.py | 42 ++++++++++++++++++++++++++---
+ 1 file changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 9521251..eb8ec9c 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -7,6 +7,8 @@ dtypes) on sm_86 through the CUDA_OCTAVE kernels; see `_octave_attend`.
+ Modified by octave-cuda (P5): the QSA selection is resolved inside the
+ kernel (`octave_decode_sparse`); the PyTorch resolution of P4 stays as
+ debug path (VLLM_CUDA_OCTAVE_QSA_TORCH=1).
++Modified by octave-cuda (P5b): the output gate is fused into the merge
++kernel (`octave_decode_sparse(..., output_gate)`).
+ """
+ 
+ from __future__ import annotations
+@@ -529,6 +531,15 @@ class Qwen4ExpQSAImpl(
+                 "octave-cuda kernels or set VLLM_CUDA_OCTAVE_QSA_TORCH=1)"
+             )
+         self._octave_signs: torch.Tensor | None = None
++        # octave-cuda (P5b): extensions with octave_feature_level() >= 1
++        # apply the output gate in the merge kernel (one launch instead of six
++        # elementwise ones per layer and step) and read int64 positions;
++        # older builds keep the PyTorch gate and the int32 cast.
++        self._octave_fused_gate = (
++            self._octave_sparse
++            and hasattr(self.octave_ops, "octave_feature_level")
++            and self.octave_ops.octave_feature_level() >= 1
++        )
+         co.log_once(
+             f"qsa:{self.kv_cache_dtype}",
+             "Qwen4Exp QSA main KV: %s, %d B per (token, KV head) slot, "
+@@ -811,11 +822,30 @@ class Qwen4ExpQSAImpl(
+         ids = block_ids if block_ids.dtype == torch.int32 else block_ids.to(torch.int32)
+         if ids.stride(-1) != 1:
+             ids = ids.contiguous()
+-        pos = positions.to(torch.int32)
++        # P5b: extensions with the fused gate also read int64 positions
++        # directly (no cast kernel per layer and step)
++        pos = (
++            positions
++            if self._octave_fused_gate
++            and positions.dtype in (torch.int32, torch.int64)
++            and positions.is_contiguous()
++            else positions.to(torch.int32)
++        )
+         req = token_to_req.to(torch.int32)
+         bt = block_table if block_table.dtype == torch.int32 else block_table.to(torch.int32)
+         hkv = kv_cache.shape[1]
+         cr = layer.indexer.compress_ratio
++        gate = output_gate.view(num_rows, self.num_heads, self.head_size)
++        fused = self._octave_fused_gate
++        from vllm.v1.attention.ops import cuda_octave as co
++
++        co.log_once(
++            "qsa-sparse-args",
++            "Octave QSA sparse: output gate %s; dtypes block_ids %s, positions %s, "
++            "token_to_req %s, block_table %s",
++            "fused into the merge kernel" if fused else "in PyTorch",
++            block_ids.dtype, positions.dtype, token_to_req.dtype, block_table.dtype,
++        )
+         for r0 in range(0, num_rows, _OCTAVE_SPARSE_ROWS_PER_CALL):
+             r1 = min(num_rows, r0 + _OCTAVE_SPARSE_ROWS_PER_CALL)
+             n = r1 - r0
+@@ -828,7 +858,7 @@ class Qwen4ExpQSAImpl(
+                 dtype=torch.float32,
+                 device=device,
+             )
+-            self.octave_ops.octave_decode_sparse(
++            args = (
+                 o[r0:r1],
+                 q[r0:r1],
+                 kv_cache,
+@@ -845,8 +875,12 @@ class Qwen4ExpQSAImpl(
+                 cr,
+                 1,
+             )
+-        gate = output_gate.view(num_rows, self.num_heads, self.head_size)
+-        o.copy_((o.float() * torch.sigmoid(gate.float())).to(o.dtype))
++            if fused:
++                self.octave_ops.octave_decode_sparse(*args, gate[r0:r1])
++            else:
++                self.octave_ops.octave_decode_sparse(*args)
++        if not fused:
++            o.copy_((o.float() * torch.sigmoid(gate.float())).to(o.dtype))
+ 
+     def _octave_attend(
+         self,
+-- 
+2.34.1
+

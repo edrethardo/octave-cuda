@@ -1,0 +1,423 @@
+From 3e25241c6dc9c0b47b446e37ccc848a297110e37 Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 11:55:26 +0100
+Subject: [PATCH 2/3] CUDA_OCTAVE: Octave KV attention backend for NVIDIA sm_86
+ (octave-cuda kernels)
+
+---
+ vllm/platforms/cuda.py                        |   4 +
+ .../v1/attention/backends/cuda_octave_attn.py | 245 ++++++++++++++++++
+ vllm/v1/attention/backends/registry.py        |   4 +
+ vllm/v1/attention/ops/cuda_octave.py          | 111 ++++++++
+ 4 files changed, 364 insertions(+)
+ create mode 100644 vllm/v1/attention/backends/cuda_octave_attn.py
+ create mode 100644 vllm/v1/attention/ops/cuda_octave.py
+
+diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
+index 1fd6748..1841ce3 100644
+--- a/vllm/platforms/cuda.py
++++ b/vllm/platforms/cuda.py
+@@ -163,6 +163,8 @@ def _get_backend_priorities(
+                 AttentionBackendEnum.TRITON_ATTN,
+                 AttentionBackendEnum.FLEX_ATTENTION,
+                 AttentionBackendEnum.TURBOQUANT,
++                # octave-cuda (P4): only valid for octave_* KV dtypes.
++                AttentionBackendEnum.CUDA_OCTAVE,
+             ]
+         else:
+             return [
+@@ -176,6 +178,8 @@ def _get_backend_priorities(
+                 AttentionBackendEnum.TRITON_ATTN,
+                 AttentionBackendEnum.FLEX_ATTENTION,
+                 AttentionBackendEnum.TURBOQUANT,
++                # octave-cuda (P4): only valid for octave_* KV dtypes.
++                AttentionBackendEnum.CUDA_OCTAVE,
+             ]
+ 
+ 
+diff --git a/vllm/v1/attention/backends/cuda_octave_attn.py b/vllm/v1/attention/backends/cuda_octave_attn.py
+new file mode 100644
+index 0000000..476b12e
+--- /dev/null
++++ b/vllm/v1/attention/backends/cuda_octave_attn.py
+@@ -0,0 +1,245 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified by octave-cuda (P4): new file, CUDA (sm_86) counterpart of
++# rocm_octave_attn.py; reuses its metadata builder and spec sizing unchanged.
++"""Octave attention backend for NVIDIA sm_86 (kernels: octave-cuda extension).
++
++Same packed KV format as ROCM_OCTAVE (`vllm/v1/attention/ops/rocm_octave.py`
++is the oracle), kernels from `torch.ops._octave_cuda_C`
++(`vllm/v1/attention/ops/cuda_octave.py` loads them):
++
++- KV write: `octave_cache_store` (bit-identical to the oracle).
++- Decode / MTP / DFlash verify: `octave_decode` tensor-core tier, up to
++  `QUERY_GROUP` consecutive query tokens of a request share each K/V read.
++- Prefill (PROVISIONAL, packed prefill is a later step): the chunk is stored
++  first, then the same decode kernel runs over every prefill token with its
++  causal K length, i.e. the chunk's own K/V are read quantized from the
++  packed cache. Correct, but O(chunk x context) and not tuned.
++
++Unsupported combinations raise; there is no dense fallback.
++"""
++
++import contextlib
++from typing import ClassVar
++
++import torch
++
++from vllm.config import get_current_vllm_config
++from vllm.config.cache import CacheDType
++from vllm.platforms.interface import DeviceCapability
++from vllm.v1.attention.backend import AttentionType
++from vllm.v1.attention.backends.rocm_octave_attn import (
++    RocmOctaveAttentionBackend,
++    RocmOctaveAttentionImpl,
++    RocmOctaveMetadata,
++    RocmOctaveMetadataBuilder,
++    _max_capture_size,
++)
++from vllm.v1.attention.ops import cuda_octave as co
++from vllm.v1.attention.ops import rocm_octave as sq
++from vllm.v1.kv_cache_layout import KVCacheLayout
++
++# Prefill query tokens per kernel call; bounds the fp32 split workspace
++# (tokens x q_heads x (head_size + 2) x 4 B with one split).
++_PREFILL_CHUNK = 2048
++
++
++class CudaOctaveAttentionBackend(RocmOctaveAttentionBackend):
++    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
++        "octave_k3v4",
++        "octave_k3v3",
++        "octave_k3v3_compact",
++    ]
++
++    @staticmethod
++    def get_name() -> str:
++        return "CUDA_OCTAVE"
++
++    @staticmethod
++    def get_impl_cls() -> type["CudaOctaveAttentionImpl"]:
++        return CudaOctaveAttentionImpl
++
++    @staticmethod
++    def get_builder_cls() -> type[RocmOctaveMetadataBuilder]:
++        return RocmOctaveMetadataBuilder
++
++    @classmethod
++    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
++        from vllm.platforms import current_platform
++
++        return current_platform.is_cuda() and (
++            (capability.major, capability.minor) in co.SUPPORTED_CAPABILITIES
++        )
++
++    @classmethod
++    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
++        # The kernels take block/head/token strides; the slot is contiguous.
++        return (KVCacheLayout.LBHNC, KVCacheLayout.LBNHC)
++
++
++class CudaOctaveAttentionImpl(RocmOctaveAttentionImpl):
++    def __init__(
++        self,
++        num_heads: int,
++        head_size: int,
++        scale: float,
++        num_kv_heads: int | None = None,
++        alibi_slopes: list[float] | None = None,
++        sliding_window: int | None = None,
++        kv_cache_dtype: str = "auto",
++        logits_soft_cap: float | None = None,
++        attn_type: str = AttentionType.DECODER,
++        kv_sharing_target_layer_name: str | None = None,
++        sinks: torch.Tensor | None = None,
++        **kwargs,
++    ) -> None:
++        if alibi_slopes is not None or sinks is not None:
++            raise NotImplementedError("CUDA_OCTAVE does not support ALiBi or sinks")
++        if sliding_window is not None or logits_soft_cap:
++            raise NotImplementedError(
++                "CUDA_OCTAVE does not support sliding window or soft cap"
++            )
++        if attn_type != AttentionType.DECODER:
++            raise NotImplementedError("CUDA_OCTAVE supports decoder attention only")
++        if kv_sharing_target_layer_name is not None:
++            raise NotImplementedError("CUDA_OCTAVE does not support KV sharing")
++
++        self.num_heads = num_heads
++        self.head_size = head_size
++        self.scale = float(scale)
++        self.num_kv_heads = num_kv_heads or num_heads
++        self.kv_cache_dtype = kv_cache_dtype
++        self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
++
++        vllm_config = get_current_vllm_config()
++        rope_dim = sq.rope_dim_from_hf_config(
++            vllm_config.model_config.hf_text_config, head_size
++        )
++        co.check_platform(head_size, rope_dim)
++        sq.register_rope_dim(head_size, rope_dim)
++        self.fmt = sq.OctaveFormat.from_cache_dtype(kv_cache_dtype, head_size, rope_dim)
++        self.ops = co.load_ops()
++        co.check_slot_bytes(self.fmt, kv_cache_dtype)
++        self._split_cap = None
++        self.max_num_kv_splits = (
++            vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
++        )
++        self._max_capture_size = _max_capture_size(vllm_config)
++        self._k_signs: torch.Tensor | None = None
++        self._v_signs: torch.Tensor | None = None
++        self._mid_o: torch.Tensor | None = None
++        co.log_once(
++            f"attn:{kv_cache_dtype}",
++            "CUDA_OCTAVE: kv_cache_dtype=%s, %d B per (token, KV head) slot, "
++            "store=octave_cache_store, decode/verify=octave_decode "
++            "(tensor-core tier, query_group=%d), prefill=PROVISIONAL decode "
++            "kernel over the packed chunk (packed prefill kernel: later step)",
++            kv_cache_dtype,
++            self.fmt.slot_bytes,
++            co.QUERY_GROUP,
++        )
++
++    def do_kv_cache_update(
++        self,
++        layer,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++    ) -> None:
++        if slot_mapping.numel() == 0:
++            return
++        k_signs, v_signs = self._signs(key.device)
++        n = slot_mapping.shape[0]
++        self.ops.octave_cache_store(
++            key[:n],
++            value[:n],
++            kv_cache,
++            slot_mapping,
++            k_signs,
++            v_signs,
++            self.fmt.kernel_code,
++        )
++
++    def _run_decode_kernel(
++        self,
++        out: torch.Tensor,
++        q: torch.Tensor,
++        kv_cache: torch.Tensor,
++        block_table: torch.Tensor,
++        q_to_req: torch.Tensor,
++        q_to_klen: torch.Tensor,
++        mid_o: torch.Tensor,
++        splits: int,
++    ) -> None:
++        k_signs, v_signs = self._signs(q.device)
++        # Async scheduling can free and reuse an input's memory before this
++        # kernel reads it; tell the allocator these are in use on the stream.
++        stream = torch.cuda.current_stream()
++        for t in (q, out, block_table, q_to_req, q_to_klen, mid_o):
++            with contextlib.suppress(Exception):
++                t.record_stream(stream)
++        self.ops.octave_decode(
++            out,
++            q,
++            kv_cache,
++            block_table,
++            q_to_req,
++            q_to_klen,
++            mid_o,
++            k_signs,
++            v_signs,
++            self.scale,
++            splits,
++            self.fmt.kernel_code,
++            False,  # fp16/bf16 query (no int8 query quantization)
++            co.QUERY_GROUP,
++        )
++
++    def _decode(
++        self,
++        out: torch.Tensor,
++        q: torch.Tensor,
++        kv_cache: torch.Tensor,
++        md: RocmOctaveMetadata,
++        q_to_req: torch.Tensor,
++        q_to_klen: torch.Tensor,
++    ) -> None:
++        num_q = q.shape[0]
++        if num_q == 0:
++            return
++        mid_o, splits = self._mid_o_buffer(num_q, q.device)
++        self._run_decode_kernel(
++            out, q, kv_cache, md.block_table, q_to_req, q_to_klen, mid_o, splits
++        )
++
++    def _prefill(
++        self,
++        out: torch.Tensor,
++        q: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: torch.Tensor,
++        md: RocmOctaveMetadata,
++    ) -> None:
++        """PROVISIONAL: the prefill tokens (already stored) run through the
++        decode kernel with their causal K lengths, in chunks of
++        _PREFILL_CHUNK query tokens with one split each."""
++        ndt, n = md.num_decode_tokens, md.num_actual_tokens
++        for start in range(ndt, n, _PREFILL_CHUNK):
++            end = min(n, start + _PREFILL_CHUNK)
++            mid_o = torch.empty(
++                (end - start, self.num_heads, 1, self.head_size + 2),
++                dtype=torch.float32,
++                device=q.device,
++            )
++            self._run_decode_kernel(
++                out[start:end],
++                q[start:end],
++                kv_cache,
++                md.block_table,
++                md.q_to_req[start:end],
++                md.q_to_klen[start:end],
++                mid_o,
++                1,
++            )
+diff --git a/vllm/v1/attention/backends/registry.py b/vllm/v1/attention/backends/registry.py
+index 73bb6e6..e732ab0 100644
+--- a/vllm/v1/attention/backends/registry.py
++++ b/vllm/v1/attention/backends/registry.py
+@@ -175,6 +175,10 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
+     ROCM_OCTAVE = (
+         "vllm.v1.attention.backends.rocm_octave_attn.RocmOctaveAttentionBackend"
+     )
++    # octave-cuda (P4): Octave KV on NVIDIA sm_86, external kernels.
++    CUDA_OCTAVE = (
++        "vllm.v1.attention.backends.cuda_octave_attn.CudaOctaveAttentionBackend"
++    )
+     ULTRAQUANT = "vllm.v1.attention.backends.ultraquant_attn.UltraQuantAttentionBackend"
+     # Placeholder for third-party/custom backends - must be registered before use
+     # set to None to avoid alias with other backend, whose value is an empty string
+diff --git a/vllm/v1/attention/ops/cuda_octave.py b/vllm/v1/attention/ops/cuda_octave.py
+new file mode 100644
+index 0000000..208fcd5
+--- /dev/null
++++ b/vllm/v1/attention/ops/cuda_octave.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified by octave-cuda (P4): new file, loader for the sm_86 Octave
++# kernels of the external octave-cuda extension (torch.ops._octave_cuda_C).
++"""Loader and dispatch helpers for the CUDA (sm_86) Octave kernels.
++
++The kernels are not part of vLLM's `_C`: they live in the octave-cuda
++extension `_octave_cuda_C`. It is found through, in this order:
++
++1. `VLLM_CUDA_OCTAVE_LIB`: path of a built `_octave_cuda_C.so`
++   (`torch.ops.load_library`);
++2. `VLLM_CUDA_OCTAVE_ROOT`: an octave-cuda checkout; `octave_cuda.build.load()`
++   JIT-builds it (needs `CUDA_HOME` with nvcc of torch's CUDA major).
++
++There is no fallback: a missing extension raises at backend construction.
++The packed format, rotation signs and rotary-dim registry are shared with the
++ROCm backend (`rocm_octave.py`, the oracle).
++"""
++
++import os
++import sys
++import threading
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++# Shapes the CUDA kernels are built for (src/decode/*.cu of octave-cuda).
++KERNEL_HEAD_SIZE = 256
++KERNEL_ROPE_DIM = 64
++# Device capabilities with validated kernels (built as sm_86 cubins only).
++SUPPORTED_CAPABILITIES = ((8, 6),)
++# Query tokens of one request that share a K/V load in the tensor-core
++# decode (decode_mma.cu supports 1..8).
++QUERY_GROUP = 8
++
++_lock = threading.Lock()
++_ops = None
++_logged: set[str] = set()
++
++
++def load_ops():
++    """Returns torch.ops._octave_cuda_C, loading the extension once."""
++    global _ops
++    if _ops is not None:
++        return _ops
++    with _lock:
++        if _ops is not None:
++            return _ops
++        lib = os.environ.get("VLLM_CUDA_OCTAVE_LIB")
++        root = os.environ.get("VLLM_CUDA_OCTAVE_ROOT")
++        if lib:
++            torch.ops.load_library(lib)
++            source = lib
++        elif root:
++            if root not in sys.path:
++                sys.path.insert(0, root)
++            from octave_cuda import build  # type: ignore[import-not-found]
++
++            build.load()
++            source = f"JIT build of {root}"
++        else:
++            raise RuntimeError(
++                "CUDA_OCTAVE needs the octave-cuda kernels: set "
++                "VLLM_CUDA_OCTAVE_LIB=<path to _octave_cuda_C.so> or "
++                "VLLM_CUDA_OCTAVE_ROOT=<octave-cuda checkout>"
++            )
++        ops = torch.ops._octave_cuda_C
++        for name in ("octave_cache_store", "octave_decode", "octave_slot_bytes"):
++            if not hasattr(ops, name):
++                raise RuntimeError(f"_octave_cuda_C from {source} lacks {name}")
++        logger.info("CUDA_OCTAVE: kernels loaded from %s", source)
++        _ops = ops
++        return ops
++
++
++def check_platform(head_size: int, rope_dim: int) -> None:
++    """Rejects every combination the kernels are not built/validated for."""
++    from vllm.platforms import current_platform
++
++    if not current_platform.is_cuda():
++        raise NotImplementedError("CUDA_OCTAVE runs on NVIDIA CUDA only")
++    cap = current_platform.get_device_capability()
++    if cap is None or (cap.major, cap.minor) not in SUPPORTED_CAPABILITIES:
++        raise NotImplementedError(
++            f"CUDA_OCTAVE kernels are validated for sm_86 only; got {cap}"
++        )
++    if head_size != KERNEL_HEAD_SIZE or rope_dim != KERNEL_ROPE_DIM:
++        raise NotImplementedError(
++            "CUDA_OCTAVE kernels need head_size=256 and 64 rotary dims; "
++            f"got head_size={head_size}, rotary dims={rope_dim}"
++        )
++
++
++def log_once(key: str, msg: str, *args) -> None:
++    if key not in _logged:
++        _logged.add(key)
++        logger.info(msg, *args)
++
++
++def check_slot_bytes(fmt, kv_cache_dtype: str) -> None:
++    """The extension and the oracle must agree on the slot size."""
++    ops = load_ops()
++    got = int(ops.octave_slot_bytes(fmt.kernel_code))
++    if got != fmt.slot_bytes:
++        raise RuntimeError(
++            f"CUDA_OCTAVE: {kv_cache_dtype} slot is {got} B in the kernels "
++            f"but {fmt.slot_bytes} B in the oracle"
++        )
+-- 
+2.34.1
+

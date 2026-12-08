@@ -1,0 +1,16 @@
+# Baseline matrix (P0 part B): kv  spec  max_len   (useful combinations only; order = run order)
+# Control arm bf16/none/32768 at the start and at the end: makes drift over the session visible.
+# The KV pool size (tokens) of every row is in server.log ("KV cache"); if max_len does not fit the pool, the start
+# error names the maximum. DFlash2 rows last: only they apply the DFlash2 taps (patch 0001 or vLLM PR #72364).
+bf16	none	32768
+fp8	none	32768
+bf16	mtp	32768
+fp8	mtp	32768
+bf16	none	98304
+fp8	mtp	98304
+# TurboQuant: not enabled for QSA layers at the pinned commit; one attempt documents the start error
+turboquant_k3v4_nc	none	32768
+bf16	dflash2	32768
+fp8	dflash2	32768
+fp8	dflash2	98304
+bf16	none	32768

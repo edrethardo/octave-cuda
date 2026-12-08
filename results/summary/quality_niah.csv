@@ -1,0 +1,25 @@
+document,kv_cache,keys_asked,keys_found,other_key_value
+base126k_cut32k,bf16 (run 1),4,4,0
+base126k_cut32k,bf16 (run 2),4,4,0
+base126k_cut32k,bf16 (run 3),4,4,0
+base126k_cut32k,octave_k3v3_compact,4,4,0
+base126k_cut32k,fp8,4,4,0
+base126k_cut32k,octave_k3v3,4,4,0
+base126k_cut32k,octave_k3v4,4,4,0
+base126k_cut32k,octave_k3v3_compact,4,4,0
+base126k_cut64k,octave_k3v3_compact,8,7,1
+base126k_cut126k,octave_k3v3_compact,16,15,1
+base126k_cut32k,fp8,4,4,0
+base126k_cut64k,fp8,8,7,1
+base126k_cut126k,fp8,16,15,1
+base126k_cut32k,fp8 (run 2),4,4,0
+base126k_cut64k,fp8 (run 2),8,7,1
+base126k_cut126k,fp8 (run 2),16,15,1
+base126k_cut32k,octave_k3v3,4,4,0
+base126k_cut64k,octave_k3v3,8,7,1
+base126k_cut126k,octave_k3v3,16,14,2
+base126k_cut32k,octave_k3v4,4,4,0
+base126k_cut64k,octave_k3v4,8,7,1
+base126k_cut126k,octave_k3v4,16,14,2
+doc256k,octave_k3v3_compact,16,16,0
+doc480k,octave_k3v3_compact,16,15,1

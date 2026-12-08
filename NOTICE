@@ -1,0 +1,26 @@
+Octave-CUDA
+Copyright 2026 Ed Rethardo
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is an independent, unofficial port. It is not affiliated with, endorsed by or supported by the vLLM project,
+AMD, NVIDIA, Alibaba/Qwen or the authors of the Octave KV cache.
+
+Origin of third-party parts
+---------------------------
+
+1. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0,
+   Copyright contributors to the vLLM project.
+   Based on commit 16d57e9e7d2d5457a5b29bacac00e422a5ed405c (0.35.0rc1.dev324):
+   - reference/rocm_octave.py: copy of vllm/v1/attention/ops/rocm_octave.py (PyTorch reference of the Octave
+     format); only provenance comment lines were added.
+   - include/octave/format.cuh, src/cache_store/store.cu, src/decode/decode.cu: CUDA ports of
+     csrc/attention/octave_format.cuh and csrc/attention/octave_attn.cu (HIP). Each file states what was changed.
+   - src/decode/decode_mma.cu: new tensor-core kernels for NVIDIA Ampere; the algorithm follows the upstream HIP
+     decode kernels.
+   - patches/0002-0009: modifications of vLLM source files; the patched files remain under the vLLM licence.
+   The Octave KV cache format and the original HIP kernels were proposed in vLLM RFC #59773 and merged in
+   vLLM PR #59774.
+
+
+No model weights are included. See THIRD_PARTY.md for the models used in the measurements and their licences.

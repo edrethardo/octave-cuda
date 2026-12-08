@@ -1,0 +1,11 @@
+kv_cache,max_model_len,kv_pool_tokens,startup_s
+bf16,34816,107741,75
+fp8,34816,181043,60
+octave_k3v4,34816,294646,60
+octave_k3v3,34816,299417,65
+octave_k3v3_compact,34816,325529,65
+fp8,135168,234095,65
+octave_k3v4,135168,428491,60
+octave_k3v3,135168,464695,60
+octave_k3v3_compact,135168,506217,65
+octave_k3v3_compact,491520,510976,60

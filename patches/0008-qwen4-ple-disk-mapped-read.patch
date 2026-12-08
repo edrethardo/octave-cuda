@@ -1,0 +1,150 @@
+From 31cbd8fba0b493b5549fd4cbbaee21e197bb3f9e Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:00:24 +0100
+Subject: [PATCH] Qwen4Exp PLE disk offload: gather rows from MADV_RANDOM
+ mappings over a thread pool (P6d)
+
+---
+ .../qwen4_exp/nvidia/ngram_embedding.py       | 87 ++++++++++++++++++-
+ 1 file changed, 86 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 3f8ede8..8a7e814 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -1,11 +1,19 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
++"""Qwen4Exp n-gram embeddings with device, host, disk and peer storage.
++
++Modified by octave-cuda (P6d): the disk-offload reader gathers the rows
++of a step from read-only MADV_RANDOM mappings of the checkpoint shards with
++numpy over a thread pool (VLLM_PLE_DISK_THREADS, default 32; 0 = the stock
++per-row preadv loop). Same bytes, same order.
++"""
+ 
+ import mmap
+ import os
+ from collections.abc import Iterable
++from concurrent.futures import ThreadPoolExecutor
+ 
++import numpy as np
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+@@ -43,6 +51,10 @@ from .host_staged_embedding import (
+ 
+ logger = init_logger(__name__)
+ 
++# octave-cuda (P6d): threads of the mapped PLE row gather; 0 = stock reader.
++_PLE_DISK_THREADS = int(os.environ.get("VLLM_PLE_DISK_THREADS", "32"))
++_PLE_ROWS_PER_THREAD = 512
++
+ __all__ = [
+     "Qwen4ExpPLEDeviceEmbedding",
+     "Qwen4ExpPLEEmbedding",
+@@ -89,6 +101,11 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         self._bound = False
+         self._fds: dict[str, int] = {}
+         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++        # octave-cuda (P6d): per plane, shard index -> row view of its mapping.
++        self._threads = max(0, _PLE_DISK_THREADS)
++        self._maps: dict[str, mmap.mmap] = {}
++        self._views: dict[str, dict[int, np.ndarray]] = {n: {} for n in self._planes}
++        self._pool: ThreadPoolExecutor | None = None
+ 
+     def allocate_embedding_weight(
+         self,
+@@ -143,6 +160,18 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+                 if path not in self._fds:
+                     self._fds[path] = os.open(path, os.O_RDONLY)
+                 fds[index], bases[index] = self._fds[path], offset
++                if self._threads:
++                    if path not in self._maps:
++                        mapped = mmap.mmap(self._fds[path], 0, prot=mmap.PROT_READ)
++                        # Rows are scattered: no read-around on page faults.
++                        mapped.madvise(mmap.MADV_RANDOM)
++                        self._maps[path] = mapped
++                    self._views[name][index] = np.frombuffer(
++                        self._maps[path],
++                        dtype=np.uint8,
++                        count=shard.numel(),
++                        offset=offset,
++                    ).reshape(tuple(shard.shape))
+             self._sources[name] = (fds, bases)
+         self._shards.clear()
+         self._bound = True
+@@ -172,6 +201,9 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         rows: torch.Tensor,
+     ) -> None:
+         """Read one plane's rows for sorted distinct ids into `rows`."""
++        if self._views[name]:
++            self._read_rows_mapped(name, shard, local, rows)
++            return
+         fds, bases = self._sources[name]
+         page, row_bytes = mmap.PAGESIZE, rows.shape[1]
+         start = bases[shard] + local * row_bytes
+@@ -195,6 +227,59 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+                 )
+ 
+ 
++    def _read_rows_mapped(
++        self,
++        name: str,
++        shard: torch.Tensor,
++        local: torch.Tensor,
++        rows: torch.Tensor,
++    ) -> None:
++        """octave-cuda (P6d): gather sorted distinct rows from the mappings.
++
++        The ids are cut into contiguous pieces at shard boundaries and into up
++        to `self._threads` parts; numpy copies each piece without the GIL, so
++        the page faults of uncached rows overlap.
++        """
++        views = self._views[name]
++        sh, lo, out = shard.numpy(), local.numpy(), rows.numpy()
++        n = sh.size
++        if n == 0:
++            return
++        # At least _PLE_ROWS_PER_THREAD rows per part: decode steps (16 rows)
++        # stay on the calling thread.
++        parts = min(self._threads, -(-n // _PLE_ROWS_PER_THREAD))
++        cuts = np.unique(
++            np.concatenate(
++                (
++                    [0, n],
++                    np.flatnonzero(sh[1:] != sh[:-1]) + 1,
++                    np.linspace(0, n, parts + 1).astype(np.int64)[1:-1],
++                )
++            )
++        )
++
++        def gather(a: int, b: int) -> None:
++            np.take(views[int(sh[a])], lo[a:b], axis=0, out=out[a:b])
++
++        if parts <= 1:
++            # One thread would fault uncached rows in one at a time: queue
++            # their reads first, as the stock reader does.
++            fds, bases = self._sources[name]
++            row_bytes = rows.shape[1]
++            start = bases[shard] + local * row_bytes
++            for fd, offset in zip(fds[shard].tolist(), start.tolist()):
++                os.posix_fadvise(fd, offset, row_bytes, os.POSIX_FADV_WILLNEED)
++            for a, b in zip(cuts[:-1].tolist(), cuts[1:].tolist()):
++                gather(a, b)
++            return
++        if self._pool is None:
++            self._pool = ThreadPoolExecutor(
++                self._threads, thread_name_prefix="ple-disk-read"
++            )
++        for _ in self._pool.map(gather, cuts[:-1].tolist(), cuts[1:].tolist()):
++            pass
++
++
+ class Qwen4ExpPLEPoolEmbedding(Qwen4ExpPLEDeviceEmbedding, WeightReloadValidator):
+     """Serve FP8 PLE rows from shards split over an NVLink or RDMA peer group."""
+ 
+-- 
+2.34.1
+

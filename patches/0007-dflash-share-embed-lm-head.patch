@@ -1,0 +1,107 @@
+From f5d6d70e4e8260c8037e0a63abe81152925f5b7d Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:20:58 +0100
+Subject: [PATCH] DFlash drafter: build no embed_tokens/lm_head when the
+ checkpoint ships none, share the target's (P6)
+
+---
+ vllm/model_executor/models/qwen3_dflash.py | 54 ++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+index ed1e08a..49e5c71 100644
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -1,7 +1,14 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified by octave-cuda (P6): with one pipeline stage, a drafter whose
++# checkpoint ships no `embed_tokens` / `lm_head` (and declares no own head)
++# builds neither; `load_dflash_model` installs the target's modules. Before,
++# both were allocated in bf16 (2 x vocab x hidden) and only then replaced.
++# VLLM_DFLASH_OWN_HEAD=1 restores the old behaviour.
+ 
+ import io
++import json
++import os
+ from collections.abc import Iterable
+ 
+ import regex as re
+@@ -14,6 +21,7 @@ from vllm import _custom_ops as ops
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+ from vllm.distributed import (
++    get_pp_group,
+     get_tensor_model_parallel_world_size,
+ )
+ from vllm.logger import init_logger
+@@ -418,6 +426,28 @@ class DFlashQwen3DecoderLayer(nn.Module):
+         return hidden_states, residual
+ 
+ 
++def _draft_checkpoint_ships(vllm_config: VllmConfig, part: str) -> bool:
++    """Whether the local draft checkpoint has a tensor named like `part`
++    (octave-cuda, P6). Unknown (no local safetensors) counts as yes."""
++    if os.environ.get("VLLM_DFLASH_OWN_HEAD", "0") == "1":
++        return True
++    spec = vllm_config.speculative_config
++    path = getattr(getattr(spec, "draft_model_config", None), "model", None)
++    if spec is None or not path or not os.path.isdir(path):
++        return True
++    if get_pp_group().world_size != 1:
++        return True
++    files = [f for f in os.listdir(path) if f.endswith(".safetensors")]
++    if not files:
++        return True
++    for f in files:
++        with open(os.path.join(path, f), "rb") as fh:
++            n = int.from_bytes(fh.read(8), "little")
++            if any(part in k for k in json.loads(fh.read(n))):
++                return True
++    return False
++
++
+ @support_torch_compile
+ class DFlashQwen3Model(nn.Module):
+     decoder_layer_cls = DFlashQwen3DecoderLayer
+@@ -484,10 +514,16 @@ class DFlashQwen3Model(nn.Module):
+ 
+         current_vllm_config = get_current_vllm_config()
+ 
+-        self.embed_tokens = VocabParallelEmbedding(
+-            self.config.vocab_size,
+-            self.config.hidden_size,
+-            prefix=maybe_prefix(prefix, "embed_tokens"),
++        # octave-cuda (P6): no own copy when the checkpoint has none;
++        # load_dflash_model installs the target's embedding.
++        self.embed_tokens = (
++            VocabParallelEmbedding(
++                self.config.vocab_size,
++                self.config.hidden_size,
++                prefix=maybe_prefix(prefix, "embed_tokens"),
++            )
++            if _draft_checkpoint_ships(vllm_config, "embed_tokens")
++            else None
+         )
+ 
+         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
+@@ -898,7 +934,15 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+         )
+ 
+         logit_scale = getattr(self.config, "logit_scale", 1.0)
+-        self.lm_head = ParallelLMHead(
++        # octave-cuda (P6): the target's head is installed instead when the
++        # drafter has none of its own (same vocabulary, no checkpoint tensor).
++        shares_head = (
++            not getattr(self.config, "has_own_lm_head", False)
++            and self.config.draft_vocab_size
++            == vllm_config.model_config.get_vocab_size()
++            and not _draft_checkpoint_ships(vllm_config, "lm_head")
++        )
++        self.lm_head = None if shares_head else ParallelLMHead(
+             self.config.draft_vocab_size,
+             self.config.hidden_size,
+             quant_config=(
+-- 
+2.34.1
+

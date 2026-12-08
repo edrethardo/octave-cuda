@@ -1,0 +1,101 @@
+From cc84354e36ebf72337f2308a759efb3278a6c14b Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:09:46 +0100
+Subject: [PATCH] Qwen4Exp MTP (NVIDIA): share embed_tokens and lm_head with
+ the target instead of loading copies (P6)
+
+---
+ vllm/models/qwen4_exp/nvidia/mtp.py | 40 +++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index afb62ce..e1bf176 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -11,8 +11,17 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
+   - emits TWO hidden streams per step (scheme A): a single stream [T, H]
+     (final-mixer collapsed, fed to the LM head) and a pre-final-mixer
+     multi stream [T, hc_count*H] (fed to the next draft step).
++
++Modified by octave-cuda (P6): with one pipeline stage the drafter builds
++no `embed_tokens` / `lm_head` of its own and skips their checkpoint weights;
++`load_eagle_model` installs the target's modules (the checkpoint has no
++MTP-specific copies, the drafter loaded the target's). Saves ~1.2 GiB
++(bf16 embedding + int4 head) that was allocated and only then replaced.
++VLLM_QWEN4_MTP_OWN_HEAD=1 restores the old behaviour.
+ """
+ 
++import os
++
+ from collections.abc import Iterable
+ 
+ import regex as re
+@@ -22,6 +31,7 @@ from transformers import Qwen4ExpTextConfig
+ 
+ from vllm import envs
+ from vllm.config import VllmConfig, replace, set_current_vllm_config
++from vllm.distributed import get_pp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
+ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+@@ -121,6 +131,19 @@ def _remap_mtp_weight_name(name: str) -> str | None:
+     return None
+ 
+ 
++def _shares_target_head() -> bool:
++    """Embedding and LM head come from the target (octave-cuda, P6).
++
++    With a single pipeline stage `load_eagle_model` always installs the
++    target's `embed_tokens` and `lm_head` on this drafter (neither is declared
++    as the drafter's own), so building and loading them here only costs
++    memory that is freed after the swap.
++    """
++    if os.environ.get("VLLM_QWEN4_MTP_OWN_HEAD", "0") == "1":
++        return False
++    return get_pp_group().world_size == 1
++
++
+ def _make_draft_vllm_config(
+     vllm_config: VllmConfig,
+     mtp_start_layer_idx: int,
+@@ -200,7 +223,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         self.hidden_size = config.hidden_size
+         self.hc_count = config.hc_count
+ 
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        # octave-cuda (P6): the target's embedding is installed later.
++        self.embed_tokens = (
++            None
++            if _shares_target_head()
++            else VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        )
+         draft_vllm_config = _make_draft_vllm_config(
+             vllm_config,
+             self.mtp_start_layer_idx,
+@@ -458,7 +486,11 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+             prefix=maybe_prefix(prefix, "mtp"),
+         )
+ 
+-        if config.tie_word_embeddings:
++        # octave-cuda (P6): the target's head is installed later.
++        self.shares_target_head = self.model.embed_tokens is None
++        if self.shares_target_head:
++            self.lm_head = None
++        elif config.tie_word_embeddings:
+             self.lm_head = self.model.embed_tokens
+         else:
+             self.lm_head = ParallelLMHead(
+@@ -505,6 +537,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         def remap_weight_names():
+             for name, weight in weights:
+                 remapped_name = _remap_mtp_weight_name(name)
++                if self.shares_target_head and remapped_name is not None and (
++                    remapped_name.startswith(("model.embed_tokens.", "lm_head."))
++                ):
++                    continue  # octave-cuda (P6): shared with the target
+                 if remapped_name is not None:
+                     yield remapped_name, weight
+ 
+-- 
+2.34.1
+

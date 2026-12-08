@@ -1,0 +1,173 @@
+From 24262734d691cae77c83cf3f20693a7fa3c7be70 Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:43:21 +0100
+Subject: [PATCH] Qwen4Exp QSA (NVIDIA): Octave selection resolved in the
+ kernel (octave_decode_sparse)
+
+---
+ vllm/models/qwen4_exp/nvidia/qsa.py | 110 +++++++++++++++++++++++++++-
+ 1 file changed, 106 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 30f7ee2..9521251 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -4,11 +4,15 @@
+ 
+ Modified by octave-cuda (P4): Octave main K/V cache (`octave_*` cache
+ dtypes) on sm_86 through the CUDA_OCTAVE kernels; see `_octave_attend`.
++Modified by octave-cuda (P5): the QSA selection is resolved inside the
++kernel (`octave_decode_sparse`); the PyTorch resolution of P4 stays as
++debug path (VLLM_CUDA_OCTAVE_QSA_TORCH=1).
+ """
+ 
+ from __future__ import annotations
+ 
+ import math
++import os
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, replace
+ from typing import ClassVar, cast
+@@ -377,6 +381,11 @@ _OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
+ # Selection rows resolved per chunk in _octave_attend (bounds the int32
+ # [rows, selection width] scratch: 512 x 8195 x 4 B = 16 MiB per tensor).
+ _OCTAVE_ROWS_PER_CHUNK = 512
++# octave-cuda (P5): rows per octave_decode_sparse call (bounds the split
++# workspace) and target CTAs per call for choosing the KV split count.
++_OCTAVE_SPARSE_ROWS_PER_CALL = 4096
++_OCTAVE_SPARSE_TARGET_CTAS = 128
++_OCTAVE_SPARSE_MAX_SPLITS = 16
+ 
+ 
+ class Qwen4ExpQSABackend(AttentionBackend):
+@@ -510,16 +519,29 @@ class Qwen4ExpQSAImpl(
+         )
+         self.octave_ops = co.load_ops()
+         co.check_slot_bytes(self.octave_fmt, self.kv_cache_dtype)
++        # octave-cuda (P5): kernel-side selection unless the debug path is
++        # requested; an extension without the sparse op is refused (no silent
++        # fallback to the PyTorch resolution).
++        self._octave_sparse = os.environ.get("VLLM_CUDA_OCTAVE_QSA_TORCH", "0") != "1"
++        if self._octave_sparse and not hasattr(self.octave_ops, "octave_decode_sparse"):
++            raise NotImplementedError(
++                "CUDA_OCTAVE: extension has no octave_decode_sparse (rebuild the "
++                "octave-cuda kernels or set VLLM_CUDA_OCTAVE_QSA_TORCH=1)"
++            )
+         self._octave_signs: torch.Tensor | None = None
+         co.log_once(
+             f"qsa:{self.kv_cache_dtype}",
+             "Qwen4Exp QSA main KV: %s, %d B per (token, KV head) slot, "
+-            "store=octave_cache_store, attention=octave_decode (tensor-core "
+-            "tier) over the indexer-selected tokens; selection resolved to "
+-            "physical slots in PyTorch (PROVISIONAL, kernel-side gather and "
+-            "the exact recent window are later steps)",
++            "store=octave_cache_store, attention=%s over the indexer-selected "
++            "tokens (qsa_selected_tokens: selected compressed blocks + causal "
++            "tail)",
+             self.kv_cache_dtype,
+             self.octave_fmt.slot_bytes,
++            "octave_decode_sparse (selection resolved in the tensor-core "
++            "kernel)"
++            if self._octave_sparse
++            else "octave_decode (tensor-core tier), selection resolved to "
++            "physical slots in PyTorch (VLLM_CUDA_OCTAVE_QSA_TORCH=1, debug)",
+         )
+ 
+     def _octave_sign_bits(self, device: torch.device) -> torch.Tensor:
+@@ -604,6 +626,19 @@ class Qwen4ExpQSAImpl(
+         token_to_req = token_to_req[:num_tokens]
+         out = output[:num_tokens]
+         output_gate = output_gate[:num_tokens]
++        if self.is_octave and self._octave_sparse:
++            self._octave_attend_sparse(
++                layer,
++                query,
++                kv_cache,
++                block_indices,
++                attn_metadata.block_table,
++                token_to_req,
++                positions,
++                out,
++                output_gate,
++            )
++            return output
+         if self.is_octave:
+             self._octave_attend(
+                 layer,
+@@ -746,6 +781,73 @@ class Qwen4ExpQSAImpl(
+         )
+         return output
+ 
++    def _octave_attend_sparse(
++        self,
++        layer: torch.nn.Module,
++        query: torch.Tensor,
++        kv_cache: torch.Tensor,
++        block_ids: torch.Tensor,
++        block_table: torch.Tensor,
++        token_to_req: torch.Tensor,
++        positions: torch.Tensor,
++        out: torch.Tensor,
++        output_gate: torch.Tensor,
++    ) -> None:
++        """Sparse attention over the Octave cache (octave-cuda P5): the
++        kernel maps each selection column of `qsa_selected_tokens` (block_ids
++        row, position, block-table row of token_to_req) to its physical slot
++        and reads it packed; no index or K/V buffer is materialized."""
++        if positions is None:
++            raise NotImplementedError("Octave QSA needs per-row query positions")
++        if kv_cache.stride(3) != 1:
++            raise NotImplementedError(
++                f"Octave QSA cannot read the main KV cache strides {kv_cache.stride()}"
++            )
++        device = query.device
++        num_rows = query.shape[0]
++        q = query.view(num_rows, self.num_heads, self.head_size)
++        o = out.view(num_rows, self.num_heads, self.head_size)
++        signs = self._octave_sign_bits(device)
++        ids = block_ids if block_ids.dtype == torch.int32 else block_ids.to(torch.int32)
++        if ids.stride(-1) != 1:
++            ids = ids.contiguous()
++        pos = positions.to(torch.int32)
++        req = token_to_req.to(torch.int32)
++        bt = block_table if block_table.dtype == torch.int32 else block_table.to(torch.int32)
++        hkv = kv_cache.shape[1]
++        cr = layer.indexer.compress_ratio
++        for r0 in range(0, num_rows, _OCTAVE_SPARSE_ROWS_PER_CALL):
++            r1 = min(num_rows, r0 + _OCTAVE_SPARSE_ROWS_PER_CALL)
++            n = r1 - r0
++            # one CTA per (query token, KV head, split): split long selections
++            # when there are few query tokens (decode / verify)
++            splits = max(1, min(_OCTAVE_SPARSE_MAX_SPLITS,
++                                _OCTAVE_SPARSE_TARGET_CTAS // max(1, n * hkv)))
++            mid_o = torch.empty(
++                (n, self.num_heads, splits, self.head_size + 2),
++                dtype=torch.float32,
++                device=device,
++            )
++            self.octave_ops.octave_decode_sparse(
++                o[r0:r1],
++                q[r0:r1],
++                kv_cache,
++                ids[r0:r1],
++                pos[r0:r1],
++                req[r0:r1],
++                bt,
++                mid_o,
++                signs,
++                signs,
++                self.scale,
++                splits,
++                self.octave_fmt.kernel_code,
++                cr,
++                1,
++            )
++        gate = output_gate.view(num_rows, self.num_heads, self.head_size)
++        o.copy_((o.float() * torch.sigmoid(gate.float())).to(o.dtype))
++
+     def _octave_attend(
+         self,
+         layer: torch.nn.Module,
+-- 
+2.34.1
+

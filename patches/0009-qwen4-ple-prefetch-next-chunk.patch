@@ -1,0 +1,322 @@
+From 12e483e68b82fb74c4ff0d4f77ea9ff9db872769 Mon Sep 17 00:00:00 2001
+From: Ed Rethardo <47067768+edrethardo@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:00:32 +0100
+Subject: [PATCH] Qwen4Exp PLE disk offload: read the next prefill chunk's rows
+ in the background (P6e)
+
+---
+ vllm/models/qwen4_exp/nvidia/model_state.py   |  15 +-
+ .../qwen4_exp/nvidia/ngram_embedding.py       | 194 +++++++++++++++++-
+ 2 files changed, 199 insertions(+), 10 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
+index 7c8dbfa..7fe48bd 100644
+--- a/vllm/models/qwen4_exp/nvidia/model_state.py
++++ b/vllm/models/qwen4_exp/nvidia/model_state.py
+@@ -1,6 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Model-runner state for Qwen4Exp PLE inputs."""
++"""Model-runner state for Qwen4Exp PLE inputs.
++
++Modified by octave-cuda (P6e): after staging a step's host PLE rows, start
++the background read of the next prefill chunk's rows (prefetch_next_rows).
++"""
+ 
+ from typing import Any
+ 
+@@ -16,6 +20,7 @@ from vllm.v1.worker.gpu.states import RequestState
+ from .ngram_embedding import (
+     Qwen4ExpNGramEmbedding,
+     Qwen4ExpPLEHostStagedEmbedding,
++    prefetch_next_rows,
+     stage_host_rows,
+ )
+ 
+@@ -118,6 +123,14 @@ class Qwen4ExpModelState(MambaHybridModelState):
+                 query_start_loc,
+                 ngram_context,
+             )
++            # octave-cuda (P6e): host copy of the token table (UVA mode,
++            # the default without a dense-history speculator); else no prefetch.
++            uva = getattr(req_states.all_token_ids, "_uva_buf", None)
++            prefetch_next_rows(
++                self.host_staged_modules,
++                input_batch,
++                None if uva is None else uva.np,
++            )
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+             ngram_context=ngram_context,
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 8a7e814..6d4e42b 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -6,12 +6,19 @@ Modified by octave-cuda (P6d): the disk-offload reader gathers the rows
+ of a step from read-only MADV_RANDOM mappings of the checkpoint shards with
+ numpy over a thread pool (VLLM_PLE_DISK_THREADS, default 32; 0 = the stock
+ per-row preadv loop). Same bytes, same order.
++
++Modified by octave-cuda (P6e): during a chunked prefill the rows of each
++request's NEXT chunk are read once in the background while the GPU runs the
++current chunk (ids hashed on the host from the prompt tokens), so the step's
++own read finds their pages in the page cache (VLLM_PLE_PREFETCH, default 1;
++0 = off). The step's read path and its bytes are unchanged.
+ """
+ 
+ import mmap
+ import os
++import types
+ from collections.abc import Iterable
+-from concurrent.futures import ThreadPoolExecutor
++from concurrent.futures import Future, ThreadPoolExecutor
+ 
+ import numpy as np
+ import torch
+@@ -54,6 +61,11 @@ logger = init_logger(__name__)
+ # octave-cuda (P6d): threads of the mapped PLE row gather; 0 = stock reader.
+ _PLE_DISK_THREADS = int(os.environ.get("VLLM_PLE_DISK_THREADS", "32"))
+ _PLE_ROWS_PER_THREAD = 512
++# octave-cuda (P6e): background read of the next prefill chunk's rows.
++_PLE_PREFETCH = int(os.environ.get("VLLM_PLE_PREFETCH", "1"))
++_PLE_PREFETCH_THREADS = int(os.environ.get("VLLM_PLE_PREFETCH_THREADS", "16"))
++# Log per step how many of the step's distinct rows the last prefetch read.
++_PLE_PREFETCH_STATS = int(os.environ.get("VLLM_PLE_PREFETCH_STATS", "0"))
+ 
+ __all__ = [
+     "Qwen4ExpPLEDeviceEmbedding",
+@@ -106,6 +118,15 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         self._maps: dict[str, mmap.mmap] = {}
+         self._views: dict[str, dict[int, np.ndarray]] = {n: {} for n in self._planes}
+         self._pool: ThreadPoolExecutor | None = None
++        # octave-cuda (P6e): one prefetch at a time on its own threads, into
++        # a private scratch buffer (never the staging buffers of the step).
++        self._prefetch_threads = max(1, _PLE_PREFETCH_THREADS)
++        self._prefetch_runner: ThreadPoolExecutor | None = None
++        self._prefetch_pool: ThreadPoolExecutor | None = None
++        self._prefetch_future: Future | None = None
++        self._prefetch_scratch: dict[str, np.ndarray] = {}
++        self._prefetch_last: np.ndarray | None = None
++        self._prefetch_skipped = 0
+ 
+     def allocate_embedding_weight(
+         self,
+@@ -185,6 +206,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         ids, inverse = ids.flatten().unique(return_inverse=True)
+         if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+             raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
++        if _PLE_PREFETCH_STATS and self._prefetch_last is not None:
++            hit = np.isin(ids.numpy(), self._prefetch_last, assume_unique=True)
++            logger.info(
++                "PLE prefetch: %d of %d step rows prefetched (%d skipped)",
++                int(hit.sum()), ids.numel(), self._prefetch_skipped,
++            )
+         shard = ids // self._shard_size
+         local = ids - shard * self._shard_size
+         for name, (_, host) in self._planes.items():
+@@ -233,6 +260,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         shard: torch.Tensor,
+         local: torch.Tensor,
+         rows: torch.Tensor,
++        prefetch: bool = False,
+     ) -> None:
+         """octave-cuda (P6d): gather sorted distinct rows from the mappings.
+ 
+@@ -241,13 +269,15 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         the page faults of uncached rows overlap.
+         """
+         views = self._views[name]
+-        sh, lo, out = shard.numpy(), local.numpy(), rows.numpy()
++        sh, lo = shard.numpy(), local.numpy()
++        out = rows if isinstance(rows, np.ndarray) else rows.numpy()
+         n = sh.size
+         if n == 0:
+             return
++        threads = self._prefetch_threads if prefetch else self._threads
+         # At least _PLE_ROWS_PER_THREAD rows per part: decode steps (16 rows)
+         # stay on the calling thread.
+-        parts = min(self._threads, -(-n // _PLE_ROWS_PER_THREAD))
++        parts = min(threads, -(-n // _PLE_ROWS_PER_THREAD))
+         cuts = np.unique(
+             np.concatenate(
+                 (
+@@ -265,20 +295,74 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+             # One thread would fault uncached rows in one at a time: queue
+             # their reads first, as the stock reader does.
+             fds, bases = self._sources[name]
+-            row_bytes = rows.shape[1]
++            row_bytes = out.shape[1]
+             start = bases[shard] + local * row_bytes
+             for fd, offset in zip(fds[shard].tolist(), start.tolist()):
+                 os.posix_fadvise(fd, offset, row_bytes, os.POSIX_FADV_WILLNEED)
+             for a, b in zip(cuts[:-1].tolist(), cuts[1:].tolist()):
+                 gather(a, b)
+             return
+-        if self._pool is None:
+-            self._pool = ThreadPoolExecutor(
+-                self._threads, thread_name_prefix="ple-disk-read"
+-            )
+-        for _ in self._pool.map(gather, cuts[:-1].tolist(), cuts[1:].tolist()):
++        if prefetch:
++            if self._prefetch_pool is None:
++                self._prefetch_pool = ThreadPoolExecutor(
++                    threads, thread_name_prefix="ple-prefetch-read"
++                )
++            pool = self._prefetch_pool
++        else:
++            if self._pool is None:
++                self._pool = ThreadPoolExecutor(
++                    self._threads, thread_name_prefix="ple-disk-read"
++                )
++            pool = self._pool
++        for _ in pool.map(gather, cuts[:-1].tolist(), cuts[1:].tolist()):
+             pass
+ 
++    def prefetch_rows(self, make_ids) -> bool:
++        """octave-cuda (P6e): read the rows of `make_ids()` in the background.
++
++        `make_ids` runs on the prefetch thread and returns CPU ids of any shape.
++        The rows land in a private scratch buffer; the point is the page cache,
++        which the step's own read of the same ids then hits. Returns False when
++        the previous prefetch still runs (nothing queued) or the reader is not
++        mapped.
++        """
++        if not self._fds or not any(self._views.values()):
++            return False
++        if self._prefetch_future is not None and not self._prefetch_future.done():
++            self._prefetch_skipped += 1
++            return False
++        if self._prefetch_runner is None:
++            self._prefetch_runner = ThreadPoolExecutor(
++                1, thread_name_prefix="ple-prefetch"
++            )
++        self._prefetch_future = self._prefetch_runner.submit(
++            self._prefetch_read, make_ids
++        )
++        return True
++
++    def wait_prefetch(self) -> None:
++        """Block until the running prefetch ends; re-raise its error."""
++        if self._prefetch_future is not None:
++            self._prefetch_future.result()
++
++    def _prefetch_read(self, make_ids) -> None:
++        ids = torch.as_tensor(make_ids()).flatten().unique()
++        # Ids outside the table are the step's own error to raise, not ours.
++        ids = ids[(ids >= 0) & (ids < self.org_vocab_size)]
++        shard = ids // self._shard_size
++        local = ids - shard * self._shard_size
++        for name in self._planes:
++            row_bytes = self._distinct_rows[name].shape[1]
++            scratch = self._prefetch_scratch.get(name)
++            if scratch is None or scratch.shape[0] < ids.numel():
++                scratch = np.empty((ids.numel(), row_bytes), dtype=np.uint8)
++                self._prefetch_scratch[name] = scratch
++            self._read_rows_mapped(
++                name, shard, local, scratch[: ids.numel()], prefetch=True
++            )
++        if _PLE_PREFETCH_STATS:
++            self._prefetch_last = ids.numpy()
++
+ 
+ class Qwen4ExpPLEPoolEmbedding(Qwen4ExpPLEDeviceEmbedding, WeightReloadValidator):
+     """Serve FP8 PLE rows from shards split over an NVLink or RDMA peer group."""
+@@ -873,3 +957,95 @@ def stage_host_rows(
+             torch.accelerator.current_stream().synchronize()
+     for _, embedding in modules:
+         embedding.stage_rows(num_tokens)
++
++
++def _host_ngram_ids(
++    module: "Qwen4ExpNGramEmbedding",
++    input_ids: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    ngram_context: torch.Tensor,
++) -> torch.Tensor:
++    """octave-cuda (P6e): `compute_ngram_ids` on the host (its CPU path).
++
++    The hash buffers live on the GPU; the CPU path needs host copies, taken
++    once per module.
++    """
++    host = module.__dict__.get("_octave_host_hash")
++    if host is None:
++        cls = type(module)
++        host = types.SimpleNamespace(
++            ngram_size=module.ngram_size,
++            heads_per_ngram=module.heads_per_ngram,
++            eos_token_id=module.eos_token_id,
++            layer_multipliers=module.layer_multipliers.cpu(),
++            ngram_heads_vocab_sizes=module.ngram_heads_vocab_sizes.cpu(),
++            ngram_heads_offsets=module.ngram_heads_offsets.cpu(),
++            _shift_precompute=cls._shift_precompute,
++            _shift_apply=cls._shift_apply,
++        )
++        module.__dict__["_octave_host_hash"] = host
++    return type(module).compute_ngram_ids(
++        host, input_ids, query_start_loc, ngram_context
++    )
++
++
++def prefetch_next_rows(
++    modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
++    input_batch,
++    token_ids: np.ndarray | None,
++) -> bool:
++    """octave-cuda (P6e): start reading the next prefill chunk's rows.
++
++    For every request that is still prefilling after this step, the next chunk
++    is assumed to be as long as this one (the scheduler's chunk), clipped to
++    the prefill length. Its tokens are prompt tokens, already on the host
++    (`token_ids` = the request state's host token table, one row per request
++    slot), so its n-gram ids can be hashed there while the GPU runs this step.
++    A wrong guess only costs the background read: the step's own read is
++    unchanged. Returns True when a prefetch was queued.
++    """
++    if not _PLE_PREFETCH or token_ids is None or not modules:
++        return False
++    if not input_batch.has_prefill:
++        # Decode-only step: nothing to read ahead, keep it at one attribute read.
++        return False
++    n = input_batch.num_reqs
++    sched = np.asarray(input_batch.num_scheduled_tokens[:n], dtype=np.int64)
++    start = (
++        np.asarray(input_batch.num_computed_prefill_tokens_np[:n], dtype=np.int64)
++        + sched
++    )
++    end = np.minimum(
++        np.asarray(input_batch.prefill_len_np[:n], dtype=np.int64), start + sched
++    )
++    todo = np.flatnonzero(input_batch.is_prefilling_np[:n] & (end > start))
++    if todo.size == 0:
++        return False
++    slots = input_batch.idx_mapping_np[:n][todo]
++    start, end = start[todo], end[todo]
++    context_len = modules[0][0].ngram_size - 1
++    eos = modules[0][0].eos_token_id
++    # Copy now: the table rows may be rewritten once this step returns.
++    pieces = [token_ids[s, a:b].copy() for s, a, b in zip(slots, start, end)]
++    context = np.full((todo.size, context_len), eos, dtype=np.int64)
++    for i, (s, a) in enumerate(zip(slots, start)):
++        lo = max(0, int(a) - context_len)
++        context[i, context_len - (int(a) - lo) :] = token_ids[s, lo:a]
++    qsl = np.zeros(todo.size + 1, dtype=np.int64)
++    np.cumsum(end - start, out=qsl[1:])
++    tokens = np.concatenate(pieces).astype(np.int64)
++    queued = False
++    for module, embedding in modules:
++        if not isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
++            continue
++
++        def make_ids(module=module):
++            return _host_ngram_ids(
++                module,
++                torch.from_numpy(tokens),
++                torch.from_numpy(qsl),
++                torch.from_numpy(context),
++            )
++
++        queued |= embedding.prefetch_rows(make_ids)
++    return queued
+-- 
+2.34.1
+

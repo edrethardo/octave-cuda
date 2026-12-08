@@ -1,0 +1,8 @@
+{"prompt": "Write a Python function `merge_intervals(intervals)` that merges overlapping closed intervals and returns them sorted. Include type hints, a docstring and five pytest test cases."}
+{"prompt": "Implement an LRU cache class in Python with O(1) get and put using only the standard library (no functools.lru_cache). Add unit tests with unittest."}
+{"prompt": "Write a Bash script that finds the 10 largest files below a directory given as argument, prints size in human-readable form and path, and handles spaces in file names correctly."}
+{"prompt": "Implement a thread-safe bounded blocking queue in C++17 with push, pop and try_pop_for(timeout). Show a small producer/consumer example in main()."}
+{"prompt": "Write a Rust function that parses a CSV line with quoted fields (RFC 4180 style, double quotes escaped by doubling) into a Vec<String>, plus tests."}
+{"prompt": "Refactor this Python into a clean, testable module and explain each change:\n\nimport sys\nd={}\nfor l in open(sys.argv[1]):\n  w=l.split()\n  for x in w:\n    x=x.lower().strip('.,;:!?')\n    if x in d: d[x]+=1\n    else: d[x]=1\nfor k in sorted(d,key=lambda k:-d[k])[:20]: print(k,d[k])"}
+{"prompt": "Write a TypeScript function `debounce` with correct generic typing for the wrapped function's parameters, a `cancel()` method, and Jest tests using fake timers."}
+{"prompt": "Implement Dijkstra's shortest path in Python for a graph given as adjacency dict {node: [(neighbor, weight), ...]}, returning distances and the path to a target. Add tests including an unreachable node."}
